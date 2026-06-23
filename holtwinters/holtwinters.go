@@ -7,8 +7,8 @@ import (
 
 // Model represents a Holt-Winters exponential smoothing model.
 //
-// Create a new model with New(), then call Fit() to estimate parameters,
-// and Forecast() or Predict() to generate predictions.
+// Uses Fortran L-BFGS-B (via go-lbfgsb) for parameter optimization, matching
+// Python statsmodels' scipy.optimize.minimize(method="L-BFGS-B").
 //
 // Example:
 //
@@ -29,14 +29,11 @@ type Model struct {
 	nobs   int
 
 	// Box-Cox
-	lambda  float64
-	boxcox  bool
+	lambda float64
+	boxcox bool
 }
 
 // New creates a new Holt-Winters model with the given configuration.
-//
-// The data will be provided later via Fit(). Use NewWithData() to
-// create and validate in one step.
 func New(config Config) *Model {
 	return &Model{config: config}
 }
@@ -52,12 +49,10 @@ func NewWithData(data []float64, config Config) (*Model, error) {
 		nobs:   len(data),
 	}
 	m.y = data
-	// Apply Box-Cox if configured
 	if m.config.UseBoxCox != nil {
 		m.boxcox = true
 		lam := *m.config.UseBoxCox
 		if lam == 0 {
-			// log transform
 			m.lambda = 0
 			m.y = BoxCox(data, 0)
 		} else {
@@ -70,16 +65,16 @@ func NewWithData(data []float64, config Config) (*Model, error) {
 	return m, nil
 }
 
-// Fit estimates model parameters and returns the result.
+// Fit estimates model parameters using Fortran L-BFGS-B optimization
+// (go-lbfgsb), matching Python statsmodels behavior.
 //
 // If params is nil, parameters are automatically estimated using
-// grid search. Otherwise, the provided parameters are used.
+// grid search + Fortran L-BFGS-B. Otherwise the provided parameters are used.
 //
 // Options:
-//   - OptGridPoints(n): set the number of grid points for brute-force search
+//   - OptGridPoints(n): set the number of grid points for brute-force search (default 20)
 //   - OptRemoveBias(b): remove bias from fitted values
 func (m *Model) Fit(data []float64, params *Params, opts ...FitOption) (*Result, error) {
-	// Apply options
 	options := fitOptions{
 		gridPoints: 20,
 		removeBias: false,
@@ -88,7 +83,6 @@ func (m *Model) Fit(data []float64, params *Params, opts ...FitOption) (*Result,
 		o(&options)
 	}
 
-	// Validate and set data
 	if err := validateData(data, m.config); err != nil {
 		return nil, err
 	}
@@ -113,7 +107,7 @@ func (m *Model) Fit(data []float64, params *Params, opts ...FitOption) (*Result,
 	var mask []bool
 
 	if params != nil {
-		// Use provided parameters
+		// Use provided parameters (no optimization)
 		finalParams = *params
 		if finalParams.InitialSeasonal == nil {
 			_, _, seas := InitValues(m.y, m.config)
@@ -129,19 +123,8 @@ func (m *Model) Fit(data []float64, params *Params, opts ...FitOption) (*Result,
 		}
 		mask = make([]bool, 6+m.config.SeasonalPeriods)
 	} else {
-		// Auto-optimize based on selected optimizer
-		var optResult OptimizeResult
-		switch options.optimizer {
-		case OptimizerFortran:
-			optResult = OptimizeFortran(m.y, m.config, options.gridPoints)
-		case OptimizerLBFGS:
-			optResult = OptimizeLBFGS(m.y, m.config, options.gridPoints)
-		case OptimizerNelderMead:
-			optResult = Optimize(m.y, m.config, nil, options.gridPoints)
-		default:
-			// OptimizerDefault or OptimizerBest: try multiple strategies
-			optResult = OptimizeBest(m.y, m.config)
-		}
+		// Auto-optimize using Fortran L-BFGS-B (go-lbfgsb)
+		optResult := OptimizeFortran(m.y, m.config, options.gridPoints)
 		finalParams = optResult.Params
 		mask = optResult.Mask
 	}
@@ -159,12 +142,10 @@ func (m *Model) predict(p Params, mask []bool, removeBias bool) *Result {
 	k := ComputeK(m.config)
 	sse, aic, aicc, bic := ComputeDiagnostics(residuals, k, m.nobs)
 
-	// Recalculate SSE based on possibly bias-corrected values
 	if removeBias {
 		sse = sumSquaredErrors(m.y, biasCorrected)
 	}
 
-	// If Box-Cox was used, inverse-transform the fitted values
 	fittedVals := raw.fittedValues
 	if m.boxcox {
 		fittedVals = InvBoxCox(fittedVals, m.lambda)
@@ -189,9 +170,6 @@ func (m *Model) predict(p Params, mask []bool, removeBias bool) *Result {
 }
 
 // Forecast generates h-step-ahead forecasts using the given parameters.
-//
-// This is a convenience method for when you already have parameters
-// and only want forecasts.
 func (m *Model) Forecast(data []float64, p Params, h int) (*Result, error) {
 	if h < 0 {
 		return nil, fmt.Errorf("holtwinters: forecast horizon must be >= 0, got %d", h)
@@ -212,7 +190,6 @@ func (m *Model) Forecast(data []float64, p Params, h int) (*Result, error) {
 	raw := engine(m.y, p, m.config, h)
 
 	residuals, biasCorrected := ComputeResiduals(m.y, raw.fittedValues, false)
-
 	sse, aic, aicc, bic := ComputeDiagnostics(residuals, ComputeK(m.config), m.nobs)
 	_ = biasCorrected
 
@@ -227,16 +204,16 @@ func (m *Model) Forecast(data []float64, p Params, h int) (*Result, error) {
 		FittedValues: fittedVals,
 		ForecastValues: forecast,
 		Residuals:      residuals,
-		Level:        raw.level,
-		Trend:        raw.trend,
-		Season:       raw.season,
-		SSE:          sse,
-		AIC:          aic,
-		AICc:         aicc,
-		BIC:          bic,
-		Params:       p,
-		Nobs:         m.nobs,
-		K:            ComputeK(m.config),
+		Level:          raw.level,
+		Trend:          raw.trend,
+		Season:         raw.season,
+		SSE:            sse,
+		AIC:            aic,
+		AICc:           aicc,
+		BIC:            bic,
+		Params:         p,
+		Nobs:           m.nobs,
+		K:              ComputeK(m.config),
 	}, nil
 }
 
@@ -245,7 +222,6 @@ func (m *Model) Forecast(data []float64, p Params, h int) (*Result, error) {
 type fitOptions struct {
 	gridPoints int
 	removeBias bool
-		optimizer  OptimizerType
 }
 
 // FitOption configures the Fit method.
@@ -269,17 +245,6 @@ func OptRemoveBias(remove bool) FitOption {
 	}
 }
 
-
-	// OptOptimizer selects the optimization algorithm.
-	//
-	//   - OptimizerDefault / OptimizerBest: tries NelderMead + seasonal decomposition (default)
-	//   - OptimizerNelderMead: grid search + Nelder-Mead simplex
-	//   - OptimizerLBFGS: grid search + L-BFGS quasi-Newton (inspired by go-prophet)
-	func OptOptimizer(t OptimizerType) FitOption {
-		return func(o *fitOptions) {
-			o.optimizer = t
-		}
-	}
 // --- Convenience functions ---
 
 // SimpleExpSmoothing fits a simple exponential smoothing model (level only).

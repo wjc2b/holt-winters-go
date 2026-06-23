@@ -570,3 +570,28 @@ func maxVal(y []float64) float64 {
 	}
 	return m
 }
+
+// gridToResultFull converts final optimized parameters to an OptimizeResult.
+// Moved from optimizer_lbfgs.go for the Fortran-only build.
+func gridToResultFull(y []float64, c Config, params Params, sse float64) OptimizeResult {
+	hasTrend := c.HasTrend()
+	hasSeasonal := c.HasSeasonal()
+	m := c.SeasonalPeriods
+
+	mask := make([]bool, 6+m)
+	for i := range mask {
+		mask[i] = true
+	}
+	if !hasTrend {
+		mask[1] = false
+		mask[4] = false
+	}
+	if !hasSeasonal {
+		mask[2] = false
+	}
+	if !c.DampedTrend {
+		mask[5] = false
+	}
+
+	return OptimizeResult{Params: params, Mask: mask, SSE: sse, GridSSE: sse}
+}
