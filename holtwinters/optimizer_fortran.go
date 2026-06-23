@@ -23,7 +23,7 @@ package holtwinters
 import (
 	"math"
 
-	"github.com/Terminally-Online/go-lbfgsb"
+	"github.com/linj/holtwinters/holtwinters/lbfgsb"
 )
 
 // ---------------------------------------------------------------------------
