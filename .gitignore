@@ -1,0 +1,27 @@
+# Binaries
+*.exe
+*.dll
+*.dylib
+*.so
+*.syso
+*.out
+
+# Test & debug
+debug_test.go
+__debug_bin
+
+# Data (large)
+*.zip
+data/
+test_data/
+plots/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
